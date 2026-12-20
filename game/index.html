@@ -1,0 +1,678 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Canyon Courier — Sunset Mail Run</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #1b1026; height: 100%; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; font-family: Georgia, "Times New Roman", serif; }
+  #wrap { position: relative; width: min(100vw, 177.78vh); aspect-ratio: 16 / 9; }
+  canvas { width: 100%; height: 100%; display: block; border-radius: 6px; box-shadow: 0 18px 60px rgba(0,0,0,.55); cursor: crosshair; }
+  #hint { position: absolute; left: 0; right: 0; bottom: -26px; text-align: center; color: #c9a87c; font-size: 13px; letter-spacing: .04em; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="sky" width="1280" height="720"></canvas>
+  <div id="hint">Arrows / WASD fly &nbsp;·&nbsp; Shift / Ctrl throttle &nbsp;·&nbsp; drag mouse to steer &nbsp;·&nbsp; C cockpit &nbsp;·&nbsp; P pause &nbsp;·&nbsp; M mute &nbsp;·&nbsp; R restart</div>
+</div>
+<script>
+"use strict";
+// Canyon Courier: one sunset mail run down a desert canyon.
+// Thread ten brass rings strung over the river, then put the little
+// cream-and-teal monoplane down on the mesa strip before dark.
+const cv = document.getElementById("sky");
+const g = cv.getContext("2d");
+const W = 1280, H = 720, HORIZON = 408;
+const clamp = (v, a, b) => v < a ? a : (v > b ? b : v);
+const lerp = (a, b, t) => a + (b - a) * t;
+const TAU = Math.PI * 2;
+
+// The course: distance along the canyon, lateral offset, height in metres.
+const RINGS = [
+  { d: 900,  x: -0.18, y: 150 }, { d: 1750, x: 0.34,  y: 205 },
+  { d: 2600, x: 0.52,  y: 130 }, { d: 3450, x: -0.42, y: 235 },
+  { d: 4300, x: -0.55, y: 165 }, { d: 5150, x: 0.08,  y: 275 },
+  { d: 6000, x: 0.58,  y: 190 }, { d: 6850, x: -0.30, y: 120 },
+  { d: 7700, x: 0.22,  y: 245 }, { d: 8550, x: -0.05, y: 170 }
+];
+const STRIP_D = 9850;            // mesa airstrip threshold
+const RING_R = 46;               // ring radius, metres of sky
+
+let mode = "title";              // title | flying | paused | done
+let cam = "chase";               // chase | cockpit
+let plane, keys = {}, drag = null, muted = false, frozen = false;
+let audio = null, engineOsc = null, engineGain = null;
+
+function freshPlane() {
+  return {
+    dist: 0, x: 0.12, alt: 185, vx: 0, vy: 0,
+    speed: 118, throttle: 0.62, bank: 0, pitch: 0,
+    score: 0, combo: 0, ringIdx: 0, time: 0,
+    msg: "", msgT: 0, verdict: "", grade: "", stall: false
+  };
+}
+plane = freshPlane();
+
+// Deterministic scenery seeds so every run paints the same canyon.
+function seeded(n) { const s = Math.sin(n * 127.1 + 311.7) * 43758.5453; return s - Math.floor(s); }
+const mesasFar = [], mesasNear = [], cacti = [], clouds = [], birds = [];
+for (let i = 0; i < 14; i++) mesasFar.push({ x: i / 14 + seeded(i) * 0.04, w: 0.10 + seeded(i + 40) * 0.13, h: 46 + seeded(i + 80) * 78 });
+for (let i = 0; i < 11; i++) mesasNear.push({ x: i / 11 + seeded(i + 120) * 0.05, w: 0.13 + seeded(i + 160) * 0.16, h: 30 + seeded(i + 200) * 52 });
+for (let i = 0; i < 46; i++) cacti.push({ d: i * 235 + seeded(i + 300) * 160, side: i % 2 ? 1 : -1, off: 0.62 + seeded(i + 340) * 0.5, s: 0.7 + seeded(i + 380) * 0.8 });
+for (let i = 0; i < 12; i++) clouds.push({ x: seeded(i + 420), y: 36 + seeded(i + 460) * 150, s: 0.6 + seeded(i + 500) * 1.1, drift: 1.5 + seeded(i + 540) * 3 });
+for (let i = 0; i < 7; i++) birds.push({ x: seeded(i + 580), y: 90 + seeded(i + 620) * 130, ph: seeded(i + 660) * TAU });
+
+function headingDeg() { return Math.round((42 + plane.bank * 38 + plane.vx * 55 + 360) % 360); }
+function nextRing() { return plane.ringIdx < RINGS.length ? RINGS[plane.ringIdx] : null; }
+
+// Project a point ahead of the plane onto the screen.
+function project(d, x, alt) {
+  const dz = d - plane.dist;
+  if (dz < 12) return null;
+  const scale = 620 / dz;
+  const sx = W / 2 + (x - plane.x) * 560 * scale - plane.bank * 46;
+  const sy = HORIZON - (alt - plane.alt) * 2.15 * scale + plane.pitch * 30;
+  return { sx, sy, scale, dz };
+}
+
+function startAudio() {
+  if (audio || muted) return;
+  try {
+    audio = new (window.AudioContext || window.webkitAudioContext)();
+    engineOsc = audio.createOscillator();
+    engineGain = audio.createGain();
+    engineOsc.type = "sawtooth";
+    engineOsc.frequency.value = 74;
+    const filter = audio.createBiquadFilter();
+    filter.type = "lowpass"; filter.frequency.value = 420;
+    engineGain.gain.value = 0.0;
+    engineOsc.connect(filter); filter.connect(engineGain); engineGain.connect(audio.destination);
+    engineOsc.start();
+  } catch (e) { audio = null; }
+}
+function chime(good) {
+  if (!audio || muted) return;
+  const o = audio.createOscillator(), gn = audio.createGain();
+  o.type = "sine";
+  o.frequency.value = good ? 880 : 196;
+  gn.gain.setValueAtTime(0.14, audio.currentTime);
+  gn.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + 0.45);
+  o.connect(gn); gn.connect(audio.destination);
+  o.start(); o.stop(audio.currentTime + 0.5);
+  if (good) setTimeout(() => chime2(), 110);
+}
+function chime2() {
+  if (!audio || muted) return;
+  const o = audio.createOscillator(), gn = audio.createGain();
+  o.type = "sine"; o.frequency.value = 1318;
+  gn.gain.setValueAtTime(0.10, audio.currentTime);
+  gn.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + 0.4);
+  o.connect(gn); gn.connect(audio.destination);
+  o.start(); o.stop(audio.currentTime + 0.45);
+}
+
+function say(text) { plane.msg = text; plane.msgT = 2.6; }
+
+function step(dt) {
+  if (mode !== "flying" || frozen) return;
+  plane.time += dt;
+  if (plane.msgT > 0) plane.msgT -= dt;
+  const left = keys.ArrowLeft || keys.KeyA, right = keys.ArrowRight || keys.KeyD;
+  const up = keys.ArrowUp || keys.KeyW, down = keys.ArrowDown || keys.KeyS;
+  let steerX = (right ? 1 : 0) - (left ? 1 : 0);
+  let steerY = (up ? 1 : 0) - (down ? 1 : 0);
+  if (drag) { steerX += drag.dx; steerY += drag.dy; }
+  if (keys.ShiftLeft || keys.ShiftRight) plane.throttle = clamp(plane.throttle + dt * 0.55, 0, 1);
+  if (keys.ControlLeft || keys.ControlRight) plane.throttle = clamp(plane.throttle - dt * 0.55, 0, 1);
+  const targetSpeed = 52 + plane.throttle * 128 - Math.max(0, plane.vy) * 0.55;
+  plane.speed += (targetSpeed - plane.speed) * Math.min(1, dt * 0.9);
+  plane.stall = plane.speed < 68 && plane.alt > 26;
+  plane.vx += (steerX * 0.85 - plane.vx) * Math.min(1, dt * 3.2);
+  const climbWish = steerY * 34 - (plane.stall ? 26 : 0);
+  plane.vy += (climbWish - plane.vy) * Math.min(1, dt * 2.4);
+  plane.bank += (clamp(steerX, -1, 1) * 0.72 - plane.bank) * Math.min(1, dt * 4.5);
+  plane.pitch += (clamp(steerY, -1, 1) * 0.30 - plane.pitch) * Math.min(1, dt * 3.6);
+  plane.x = clamp(plane.x + plane.vx * dt * 0.55, -1.25, 1.25);
+  plane.alt += plane.vy * dt;
+  const prevDist = plane.dist;
+  plane.dist += plane.speed * 0.514 * dt * 3.1;   // knots to canyon metres, briskly
+
+  const ring = nextRing();
+  if (ring && prevDist < ring.d && plane.dist >= ring.d) {
+    const dx = (plane.x - ring.x) * 190, dy = plane.alt - ring.y;
+    const miss = Math.hypot(dx, dy);
+    if (miss < RING_R) {
+      plane.combo += 1;
+      const centre = miss < 15;
+      const gained = 120 + plane.combo * 35 + (centre ? 90 : 0);
+      plane.score += gained;
+      say(centre ? "Dead centre! +" + gained : "Through the ring  +" + gained);
+      chime(true);
+    } else {
+      plane.combo = 0;
+      say("Missed that ring — the mail still rides on");
+      chime(false);
+    }
+    plane.ringIdx += 1;
+    if (plane.ringIdx === RINGS.length) say("All rings done — line up on the mesa strip");
+  }
+
+  if (plane.alt <= 4) { touchdown(); return; }
+  if (plane.alt > 430) { plane.alt = 430; plane.vy = Math.min(plane.vy, 0); }
+  if (Math.abs(plane.x) > 1.18 && plane.alt < 120) return finish("Into the canyon wall", "The cliff always wins that argument.");
+  if (plane.dist > STRIP_D + 2600) return finish("Flew past the strip into the dusk", "Turn back tomorrow, courier.");
+  if (engineOsc && !muted) {
+    engineOsc.frequency.value = 52 + plane.throttle * 58 + plane.speed * 0.08;
+    engineGain.gain.value = 0.028 + plane.throttle * 0.03;
+  }
+}
+
+function touchdown() {
+  const onStrip = plane.dist > STRIP_D - 120 && plane.dist < STRIP_D + 1500 && Math.abs(plane.x) < 0.30;
+  const gentle = plane.vy > -13 && plane.speed < 118 && Math.abs(plane.bank) < 0.34;
+  if (onStrip && gentle) {
+    const bonus = Math.max(0, 420 - Math.round(plane.time) * 2) + (plane.speed < 92 ? 160 : 0);
+    plane.score += bonus;
+    finish("Mail delivered before dark", "Wheels kiss the mesa dust. Landing bonus +" + bonus + ".");
+  } else if (onStrip) {
+    finish("A very firm arrival", "Too fast, too steep or too banked — the mail is fine, the pride is not.");
+  } else {
+    finish("Down in the scrub", "The strip was the flat bit with the lamps, courier.");
+  }
+}
+function finish(verdict, grade) {
+  mode = "done"; plane.verdict = verdict; plane.grade = grade;
+  if (engineGain) engineGain.gain.value = 0;
+}
+
+// ---------- painting ----------
+function paintSky(t) {
+  const grad = g.createLinearGradient(0, 0, 0, HORIZON + 40);
+  grad.addColorStop(0, "#2c1e4f"); grad.addColorStop(0.38, "#7a3560");
+  grad.addColorStop(0.72, "#d96b43"); grad.addColorStop(1, "#f7b267");
+  g.fillStyle = grad; g.fillRect(0, 0, W, HORIZON + 40);
+  const sunX = W * 0.68 - plane.x * 60, sunY = HORIZON - 96;
+  const halo = g.createRadialGradient(sunX, sunY, 8, sunX, sunY, 190);
+  halo.addColorStop(0, "rgba(255,214,150,.95)"); halo.addColorStop(0.25, "rgba(255,160,90,.45)");
+  halo.addColorStop(1, "rgba(255,140,80,0)");
+  g.fillStyle = halo; g.fillRect(sunX - 200, sunY - 200, 400, 400);
+  g.fillStyle = "#ffe3ae"; g.beginPath(); g.arc(sunX, sunY, 42, 0, TAU); g.fill();
+  g.fillStyle = "rgba(255,186,166,.52)";   // sunset-lit cloud bellies
+  for (const c of clouds) {
+    const cx = ((c.x + t * c.drift * 0.0016 - plane.x * 0.03) % 1.15) * W - 60;
+    const cy = c.y, s = c.s;
+    g.beginPath();
+    g.ellipse(cx, cy, 74 * s, 15 * s, 0, 0, TAU);
+    g.ellipse(cx + 44 * s, cy + 6, 52 * s, 12 * s, 0, 0, TAU);
+    g.ellipse(cx - 48 * s, cy + 7, 46 * s, 11 * s, 0, 0, TAU);
+    g.fill();
+  }
+  g.strokeStyle = "rgba(40,20,40,.75)"; g.lineWidth = 2.4; g.lineCap = "round";
+  for (const b of birds) {
+    const bx = ((b.x + t * 0.008) % 1.1) * W - 40, by = b.y + Math.sin(t * 1.7 + b.ph) * 7;
+    const flap = Math.sin(t * 9 + b.ph) * 6;
+    g.beginPath();
+    g.moveTo(bx - 13, by + flap); g.quadraticCurveTo(bx - 4, by - 4, bx, by);
+    g.quadraticCurveTo(bx + 4, by - 4, bx + 13, by + flap);
+    g.stroke();
+  }
+}
+
+function mesaRow(row, base, colour, parallax) {
+  g.fillStyle = colour;
+  for (const m of row) {
+    const cx = ((m.x - plane.x * parallax) % 1.3 + 1.3) % 1.3 * W - W * 0.15;
+    const w = m.w * W, top = base - m.h, inset = w * 0.16;
+    g.beginPath();
+    g.moveTo(cx - w / 2, base); g.lineTo(cx - w / 2 + inset, top);
+    g.lineTo(cx + w / 2 - inset, top); g.lineTo(cx + w / 2, base);
+    g.closePath(); g.fill();
+    g.fillStyle = "rgba(255,190,130,.20)";
+    g.fillRect(cx - w / 2 + inset, top, w - inset * 2, 5);
+    g.fillStyle = colour;
+  }
+}
+
+function paintGround(t) {
+  const floor = g.createLinearGradient(0, HORIZON, 0, H);
+  floor.addColorStop(0, "#b85c38"); floor.addColorStop(0.45, "#8f4128"); floor.addColorStop(1, "#5e2a1e");
+  g.fillStyle = floor; g.fillRect(0, HORIZON, W, H - HORIZON);
+  // Canyon walls sweeping in from both edges.
+  for (const side of [-1, 1]) {
+    const wall = g.createLinearGradient(side < 0 ? 0 : W, 0, W / 2, 0);
+    wall.addColorStop(0, "#4a2436"); wall.addColorStop(1, "rgba(122,53,48,0)");
+    g.fillStyle = wall;
+    g.beginPath();
+    g.moveTo(side < 0 ? 0 : W, HORIZON - 66);
+    g.lineTo(W / 2 + side * 205 - plane.x * 90, HORIZON + 26);
+    g.lineTo(W / 2 + side * 560 - plane.x * 150, H);
+    g.lineTo(side < 0 ? 0 : W, H);
+    g.closePath(); g.fill();
+  }
+  // The river, a teal ribbon winding down the floor.
+  g.beginPath();
+  for (let i = 0; i <= 24; i++) {
+    const f = i / 24, yy = HORIZON + Math.pow(f, 1.7) * (H - HORIZON);
+    const wander = Math.sin((plane.dist * 0.004) + f * 5.2) * 88 * f;
+    const xx = W / 2 + wander - plane.x * 260 * f;
+    if (i === 0) g.moveTo(xx, yy); else g.lineTo(xx, yy);
+  }
+  g.strokeStyle = "rgba(64,178,176,.80)"; g.lineWidth = 15; g.lineCap = "round"; g.stroke();
+  g.strokeStyle = "rgba(190,240,230,.50)"; g.lineWidth = 4; g.stroke();
+  // Scrolling scrub lines give the speed away.
+  g.strokeStyle = "rgba(255,205,150,.28)"; g.lineWidth = 2;
+  for (let i = 0; i < 15; i++) {
+    const f = ((i / 15) + (plane.dist % 170) / 170 / 15) % 1;
+    const yy = HORIZON + Math.pow(f, 1.8) * (H - HORIZON);
+    const spread = 60 + f * 620;
+    g.beginPath();
+    g.moveTo(W / 2 - spread - plane.x * 200 * f, yy);
+    g.lineTo(W / 2 - spread * 0.42 - plane.x * 200 * f, yy);
+    g.moveTo(W / 2 + spread * 0.42 - plane.x * 200 * f, yy);
+    g.lineTo(W / 2 + spread - plane.x * 200 * f, yy);
+    g.stroke();
+  }
+  for (const c of cacti) {
+    const p = project(c.d + Math.floor(plane.dist / 11040) * 11040, c.side * c.off, 6);
+    if (!p || p.dz > 1500) continue;
+    const s = clamp(p.scale, 0.12, 2.4) * c.s;
+    g.strokeStyle = "#2e6b4f"; g.lineWidth = 7 * s; g.lineCap = "round";
+    g.beginPath();
+    g.moveTo(p.sx, p.sy); g.lineTo(p.sx, p.sy - 44 * s);
+    g.moveTo(p.sx, p.sy - 26 * s); g.lineTo(p.sx - 15 * s, p.sy - 26 * s); g.lineTo(p.sx - 15 * s, p.sy - 40 * s);
+    g.moveTo(p.sx, p.sy - 32 * s); g.lineTo(p.sx + 15 * s, p.sy - 32 * s); g.lineTo(p.sx + 15 * s, p.sy - 47 * s);
+    g.stroke();
+  }
+}
+
+function paintStrip() {
+  const near = project(STRIP_D + 1250, 0, 8), far = project(STRIP_D, 0, 8);
+  if (!near || !far) return;
+  const wFar = 120 * far.scale, wNear = 120 * near.scale;
+  g.fillStyle = "#3d3348";
+  g.beginPath();
+  g.moveTo(far.sx - wFar, far.sy); g.lineTo(far.sx + wFar, far.sy);
+  g.lineTo(near.sx + wNear, near.sy); g.lineTo(near.sx - wNear, near.sy);
+  g.closePath(); g.fill();
+  g.strokeStyle = "#f5e6c8"; g.lineWidth = Math.max(2, 5 * far.scale);
+  g.setLineDash([26 * far.scale + 6, 20 * far.scale + 6]);
+  g.beginPath(); g.moveTo(far.sx, far.sy); g.lineTo(near.sx, near.sy); g.stroke();
+  g.setLineDash([]);
+  for (let i = 0; i < 7; i++) {
+    const f = i / 6, lx = lerp(far.sx, near.sx, f), ly = lerp(far.sy, near.sy, f);
+    const lw = lerp(wFar, wNear, f) + 14;
+    for (const s of [-1, 1]) {
+      g.fillStyle = "#ffd98a";
+      g.beginPath(); g.arc(lx + s * lw, ly, Math.max(2.5, 6 * far.scale), 0, TAU); g.fill();
+      g.fillStyle = "rgba(255,200,110,.30)";
+      g.beginPath(); g.arc(lx + s * lw, ly, Math.max(6, 15 * far.scale), 0, TAU); g.fill();
+    }
+  }
+  // Threshold chevrons and a windsock that means business.
+  g.fillStyle = "#f5e6c8";
+  for (let i = -2; i <= 2; i++) g.fillRect(far.sx + i * wFar * 0.36 - 4, far.sy - 3, 8, Math.max(4, 26 * far.scale));
+  const sock = project(STRIP_D + 180, 0.48, 26);
+  if (sock) {
+    g.strokeStyle = "#e8dcc4"; g.lineWidth = 3;
+    g.beginPath(); g.moveTo(sock.sx, sock.sy + 44 * sock.scale); g.lineTo(sock.sx, sock.sy); g.stroke();
+    g.fillStyle = "#e4572e";
+    g.beginPath();
+    g.moveTo(sock.sx, sock.sy); g.lineTo(sock.sx + 52 * sock.scale, sock.sy + 9 * sock.scale);
+    g.lineTo(sock.sx, sock.sy + 17 * sock.scale); g.closePath(); g.fill();
+  }
+}
+
+function paintRings(t) {
+  for (let i = RINGS.length - 1; i >= plane.ringIdx; i--) {
+    const r = RINGS[i], p = project(r.d, r.x, r.y);
+    if (!p || p.dz > 2600) continue;
+    const rad = RING_R * 2.15 * p.scale;
+    const isNext = i === plane.ringIdx;
+    g.strokeStyle = isNext ? "#ffd166" : "rgba(255,209,102,.45)";
+    g.lineWidth = clamp(11 * p.scale, 2, 17);
+    g.beginPath(); g.arc(p.sx, p.sy, Math.max(rad, 5), 0, TAU); g.stroke();
+    g.strokeStyle = isNext ? "rgba(255,240,200,.9)" : "rgba(255,240,200,.35)";
+    g.lineWidth = clamp(3.4 * p.scale, 1, 5);
+    g.beginPath(); g.arc(p.sx, p.sy, Math.max(rad, 5), 0, TAU); g.stroke();
+    if (isNext) {
+      const pulse = 1 + Math.sin(t * 4.2) * 0.045;
+      g.strokeStyle = "rgba(255,209,102,.35)"; g.lineWidth = 3;
+      g.beginPath(); g.arc(p.sx, p.sy, Math.max(rad, 5) * pulse + 13, 0, TAU); g.stroke();
+      g.fillStyle = "#fff3d6"; g.font = "bold 19px Georgia"; g.textAlign = "center";
+      g.fillText("RING " + (i + 1) + " · " + Math.max(0, Math.round(p.dz)) + " m", p.sx, p.sy - rad - 18);
+    }
+  }
+}
+
+function paintPlaneChase(t) {
+  const cx = W / 2, cy = H * 0.66 + Math.sin(t * 2.1) * 5 - plane.pitch * 44;
+  g.save(); g.translate(cx, cy); g.rotate(plane.bank * 0.85);
+  // Soft shadow far below sells the height.
+  g.restore();
+  const shY = HORIZON + 190 + clamp(plane.alt, 0, 320) * 0.32;
+  g.fillStyle = "rgba(40,14,24,.32)";
+  g.beginPath(); g.ellipse(cx - plane.x * 60, shY, 118, 17, 0, 0, TAU); g.fill();
+  g.save(); g.translate(cx, cy); g.rotate(plane.bank * 0.85);
+  // Wings first: cream canvas, teal tips, mail roundel.
+  g.fillStyle = "#f2e3c2";
+  g.beginPath();
+  g.moveTo(-252, 26); g.quadraticCurveTo(-120, -6, -34, 4); g.lineTo(34, 4);
+  g.quadraticCurveTo(120, -6, 252, 26); g.lineTo(240, 48);
+  g.quadraticCurveTo(110, 30, 30, 34); g.lineTo(-30, 34);
+  g.quadraticCurveTo(-110, 30, -240, 48); g.closePath(); g.fill();
+  g.fillStyle = "#177e7a";
+  g.beginPath(); g.moveTo(-252, 26); g.lineTo(-196, 14); g.lineTo(-190, 40); g.lineTo(-240, 48); g.closePath(); g.fill();
+  g.beginPath(); g.moveTo(252, 26); g.lineTo(196, 14); g.lineTo(190, 40); g.lineTo(240, 48); g.closePath(); g.fill();
+  g.fillStyle = "#e4572e";
+  g.beginPath(); g.arc(-128, 22, 17, 0, TAU); g.fill();
+  g.beginPath(); g.arc(128, 22, 17, 0, TAU); g.fill();
+  g.fillStyle = "#fff6e0"; g.font = "bold 17px Georgia"; g.textAlign = "center";
+  g.fillText("✉", -128, 28); g.fillText("✉", 128, 28);
+  // Tail feathers behind the fuselage.
+  g.fillStyle = "#177e7a";
+  g.beginPath(); g.moveTo(-16, 66); g.lineTo(-86, 96); g.lineTo(-78, 112); g.lineTo(-8, 92); g.closePath(); g.fill();
+  g.beginPath(); g.moveTo(16, 66); g.lineTo(86, 96); g.lineTo(78, 112); g.lineTo(8, 92); g.closePath(); g.fill();
+  g.fillStyle = "#e4572e";
+  g.beginPath(); g.moveTo(0, 34); g.lineTo(-13, 96); g.lineTo(13, 96); g.closePath(); g.fill();
+  // Fuselage: a plump teal teardrop with a cream spine.
+  const body = g.createLinearGradient(0, -56, 0, 104);
+  body.addColorStop(0, "#2aa198"); body.addColorStop(0.55, "#177e7a"); body.addColorStop(1, "#0d5450");
+  g.fillStyle = body;
+  g.beginPath();
+  g.moveTo(0, -62);
+  g.bezierCurveTo(34, -40, 38, 6, 30, 52);
+  g.bezierCurveTo(24, 84, 12, 102, 0, 106);
+  g.bezierCurveTo(-12, 102, -24, 84, -30, 52);
+  g.bezierCurveTo(-38, 6, -34, -40, 0, -62);
+  g.fill();
+  g.fillStyle = "#f2e3c2";
+  g.beginPath(); g.ellipse(0, 58, 13, 40, 0, 0, TAU); g.fill();
+  // Cockpit glass and the pilot's scarf streaming in the slipstream.
+  g.fillStyle = "#bfe8ef";
+  g.beginPath(); g.ellipse(0, -8, 19, 30, 0, 0, TAU); g.fill();
+  g.fillStyle = "rgba(255,255,255,.75)";
+  g.beginPath(); g.ellipse(-6, -20, 6, 14, -0.4, 0, TAU); g.fill();
+  g.strokeStyle = "#e4572e"; g.lineWidth = 7; g.lineCap = "round";
+  g.beginPath();
+  g.moveTo(10, 16);
+  g.quadraticCurveTo(38 + Math.sin(t * 11) * 7, 40, 30 + Math.sin(t * 13 + 2) * 10, 72);
+  g.stroke();
+  // Mail sacks slung either side, stencilled and bulging.
+  for (const s of [-1, 1]) {
+    g.fillStyle = "#c98f4e";
+    g.beginPath(); g.ellipse(s * 46, 44, 17, 25, s * 0.24, 0, TAU); g.fill();
+    g.fillStyle = "#7a4a21"; g.font = "bold 12px Georgia";
+    g.fillText("MAIL", s * 46, 48);
+  }
+  // Propeller: a translucent disc plus two honest blades.
+  g.fillStyle = "rgba(240,240,235,.16)";
+  g.beginPath(); g.ellipse(0, -64, 74, 15, 0, 0, TAU); g.fill();
+  g.save(); g.translate(0, -64); g.rotate(t * 34);
+  g.fillStyle = "rgba(70,44,28,.85)";
+  g.beginPath(); g.ellipse(0, -33, 7, 35, 0, 0, TAU); g.fill();
+  g.beginPath(); g.ellipse(0, 33, 7, 35, 0, 0, TAU); g.fill();
+  g.restore();
+  g.fillStyle = "#e4572e";
+  g.beginPath(); g.arc(0, -64, 11, 0, TAU); g.fill();
+  g.restore();
+}
+
+function gauge(cx, cy, r, label, value, frac, unit) {
+  g.fillStyle = "#241a30"; g.beginPath(); g.arc(cx, cy, r + 7, 0, TAU); g.fill();
+  g.strokeStyle = "#c9a87c"; g.lineWidth = 3;
+  g.beginPath(); g.arc(cx, cy, r + 7, 0, TAU); g.stroke();
+  g.fillStyle = "#171021"; g.beginPath(); g.arc(cx, cy, r, 0, TAU); g.fill();
+  for (let i = 0; i <= 10; i++) {
+    const a = Math.PI * 0.75 + i / 10 * Math.PI * 1.5;
+    g.strokeStyle = i % 5 === 0 ? "#ffd98a" : "rgba(255,217,138,.45)";
+    g.lineWidth = i % 5 === 0 ? 3 : 1.6;
+    g.beginPath();
+    g.moveTo(cx + Math.cos(a) * (r - 9), cy + Math.sin(a) * (r - 9));
+    g.lineTo(cx + Math.cos(a) * (r - 2), cy + Math.sin(a) * (r - 2));
+    g.stroke();
+  }
+  const na = Math.PI * 0.75 + clamp(frac, 0, 1) * Math.PI * 1.5;
+  g.strokeStyle = "#ffcf6e"; g.lineWidth = 4; g.lineCap = "round";
+  g.beginPath(); g.moveTo(cx, cy);
+  g.lineTo(cx + Math.cos(na) * (r - 13), cy + Math.sin(na) * (r - 13)); g.stroke();
+  g.fillStyle = "#ffcf6e"; g.beginPath(); g.arc(cx, cy, 5, 0, TAU); g.fill();
+  g.fillStyle = "#f5e6c8"; g.textAlign = "center";
+  g.font = "bold 21px Georgia"; g.fillText(value, cx, cy + r * 0.62);
+  g.font = "11px Georgia"; g.fillStyle = "#c9a87c";
+  g.fillText(label + " " + unit, cx, cy + r * 0.62 + 16);
+}
+
+function paintCockpit(t) {
+  // Windshield frame and the nose, with the prop disc ahead.
+  g.fillStyle = "rgba(240,240,235,.13)";
+  g.beginPath(); g.ellipse(W / 2, H * 0.52, 96, 120, 0, 0, TAU); g.fill();
+  g.save(); g.translate(W / 2, H * 0.52); g.rotate(t * 34);
+  g.fillStyle = "rgba(70,44,28,.55)";
+  g.beginPath(); g.ellipse(0, -84, 11, 88, 0, 0, TAU); g.fill();
+  g.beginPath(); g.ellipse(0, 84, 11, 88, 0, 0, TAU); g.fill();
+  g.restore();
+  g.fillStyle = "#0d5450";
+  g.beginPath();
+  g.moveTo(W / 2 - 120, H); g.quadraticCurveTo(W / 2, H * 0.50, W / 2 + 120, H);
+  g.closePath(); g.fill();
+  g.fillStyle = "#e4572e";
+  g.beginPath(); g.arc(W / 2, H * 0.52, 15, 0, TAU); g.fill();
+  // Dashboard slab with a stitched leather top edge.
+  const dash = g.createLinearGradient(0, H - 218, 0, H);
+  dash.addColorStop(0, "#3a2a44"); dash.addColorStop(1, "#1d1428");
+  g.fillStyle = dash;
+  g.beginPath();
+  g.moveTo(70, H); g.lineTo(150, H - 196); g.quadraticCurveTo(W / 2, H - 238, W - 150, H - 196);
+  g.lineTo(W - 70, H); g.closePath(); g.fill();
+  g.strokeStyle = "#c9a87c"; g.lineWidth = 3; g.setLineDash([9, 7]);
+  g.beginPath(); g.moveTo(158, H - 188);
+  g.quadraticCurveTo(W / 2, H - 228, W - 158, H - 188); g.stroke();
+  g.setLineDash([]);
+  const gy = H - 104;
+  gauge(W / 2 - 330, gy, 66, "ALTITUDE", String(Math.round(plane.alt)), plane.alt / 430, "m");
+  gauge(W / 2 - 165, gy, 66, "AIRSPEED", String(Math.round(plane.speed)), plane.speed / 190, "kt");
+  // Attitude ball in the middle, banked with the aeroplane.
+  g.save(); g.translate(W / 2, gy);
+  g.beginPath(); g.arc(0, 0, 66, 0, TAU); g.clip();
+  g.rotate(-plane.bank * 0.8);
+  g.fillStyle = "#3d7ea6"; g.fillRect(-80, -80 + plane.pitch * 60, 160, 80);
+  g.fillStyle = "#8f5a33"; g.fillRect(-80, plane.pitch * 60, 160, 80);
+  g.strokeStyle = "#fff6e0"; g.lineWidth = 3;
+  g.beginPath(); g.moveTo(-80, plane.pitch * 60); g.lineTo(80, plane.pitch * 60); g.stroke();
+  g.restore();
+  g.strokeStyle = "#c9a87c"; g.lineWidth = 3;
+  g.beginPath(); g.arc(W / 2, gy, 73, 0, TAU); g.stroke();
+  g.strokeStyle = "#ffd166"; g.lineWidth = 5; g.lineCap = "round";
+  g.beginPath();
+  g.moveTo(W / 2 - 38, gy); g.lineTo(W / 2 - 12, gy); g.lineTo(W / 2, gy + 9);
+  g.lineTo(W / 2 + 12, gy); g.lineTo(W / 2 + 38, gy); g.stroke();
+  g.fillStyle = "#c9a87c"; g.font = "11px Georgia"; g.textAlign = "center";
+  g.fillText("ATTITUDE", W / 2, gy + 58);
+  gauge(W / 2 + 165, gy, 66, "HEADING", String(headingDeg()).padStart(3, "0") + "°", headingDeg() / 360, "");
+  gauge(W / 2 + 330, gy, 66, "THROTTLE", Math.round(plane.throttle * 100) + "%", plane.throttle, "");
+  // Windshield pillars.
+  g.strokeStyle = "#241a30"; g.lineWidth = 26; g.lineCap = "round";
+  g.beginPath(); g.moveTo(96, H - 150); g.lineTo(210, 60); g.stroke();
+  g.beginPath(); g.moveTo(W - 96, H - 150); g.lineTo(W - 210, 60); g.stroke();
+  g.lineWidth = 20;
+  g.beginPath(); g.moveTo(210, 60); g.quadraticCurveTo(W / 2, 18, W - 210, 60); g.stroke();
+}
+
+function paintHud() {
+  g.fillStyle = "rgba(24,14,34,.62)";
+  g.beginPath(); g.roundRect(22, 20, 470, 64, 14); g.fill();
+  g.strokeStyle = "rgba(255,209,102,.55)"; g.lineWidth = 1.6; g.stroke();
+  g.textAlign = "left"; g.fillStyle = "#ffd98a"; g.font = "bold 15px Georgia";
+  g.fillText("ALT", 42, 45); g.fillText("SPD", 158, 45); g.fillText("HDG", 274, 45); g.fillText("RINGS", 392, 45);
+  g.fillStyle = "#fff6e0"; g.font = "bold 27px Georgia";
+  g.fillText(Math.round(plane.alt) + " m", 42, 76);
+  g.fillText(Math.round(plane.speed) + " kt", 158, 76);
+  g.fillText(String(headingDeg()).padStart(3, "0") + "°", 274, 76);
+  g.fillText(plane.ringIdx + " / " + RINGS.length, 392, 76);
+  g.fillStyle = "rgba(24,14,34,.62)";
+  g.beginPath(); g.roundRect(W - 300, 20, 278, 64, 14); g.fill();
+  g.strokeStyle = "rgba(255,209,102,.55)"; g.stroke();
+  g.fillStyle = "#ffd98a"; g.font = "bold 15px Georgia";
+  g.fillText("SCORE", W - 278, 45); g.fillText("TIME", W - 150, 45);
+  g.fillStyle = "#fff6e0"; g.font = "bold 27px Georgia";
+  g.fillText(String(plane.score), W - 278, 76);
+  const mm = String(Math.floor(plane.time / 60)), ss = String(Math.floor(plane.time % 60)).padStart(2, "0");
+  g.fillText(mm + ":" + ss, W - 150, 76);
+  // Compass strip along the top centre.
+  g.fillStyle = "rgba(24,14,34,.5)";
+  g.beginPath(); g.roundRect(W / 2 - 150, 20, 300, 40, 12); g.fill();
+  g.textAlign = "center"; g.font = "bold 16px Georgia";
+  const hdg = headingDeg();
+  for (let off = -60; off <= 60; off += 15) {
+    const val = (hdg + off + 360) % 360;
+    const label = val === 0 ? "N" : val === 90 ? "E" : val === 180 ? "S" : val === 270 ? "W" : String(val);
+    g.fillStyle = off === 0 ? "#ffd166" : "rgba(245,230,200,.75)";
+    g.fillText(label, W / 2 + off * 2.2, 47);
+  }
+  g.fillStyle = "#e4572e";
+  g.beginPath(); g.moveTo(W / 2 - 7, 62); g.lineTo(W / 2 + 7, 62); g.lineTo(W / 2, 72); g.closePath(); g.fill();
+  if (plane.stall && mode === "flying") {
+    g.fillStyle = "rgba(180,30,30,.88)";
+    g.beginPath(); g.roundRect(W / 2 - 128, 92, 256, 42, 10); g.fill();
+    g.fillStyle = "#fff"; g.font = "bold 24px Georgia";
+    g.fillText("⚠ STALL — nose down", W / 2, 121);
+  }
+  if (plane.msgT > 0 && plane.msg) {
+    g.fillStyle = "rgba(24,14,34,.66)";
+    g.beginPath(); g.roundRect(W / 2 - 310, 140, 620, 46, 14); g.fill();
+    g.fillStyle = "#ffe9bd"; g.font = "italic bold 24px Georgia";
+    g.fillText(plane.msg, W / 2, 171);
+  }
+  if (plane.combo > 1 && mode === "flying") {
+    g.fillStyle = "#ffd166"; g.font = "bold 22px Georgia"; g.textAlign = "right";
+    g.fillText("combo ×" + plane.combo, W - 34, 122);
+  }
+}
+
+function paintTitle(t) {
+  paintSky(t); mesaRow(mesasFar, HORIZON + 6, "#6e3350", 0.02); mesaRow(mesasNear, HORIZON + 16, "#53263d", 0.05);
+  paintGround(t); paintRings(t); paintPlaneChase(t);
+  g.fillStyle = "rgba(20,10,30,.42)"; g.fillRect(0, 0, W, H);
+  g.textAlign = "center";
+  g.fillStyle = "#ffd166"; g.font = "bold 30px Georgia";
+  g.fillText("✉  THE EVENING POST PRESENTS  ✉", W / 2, 128);
+  g.fillStyle = "#fff6e0"; g.font = "bold 92px Georgia";
+  g.shadowColor = "rgba(0,0,0,.5)"; g.shadowBlur = 18; g.shadowOffsetY = 5;
+  g.fillText("Canyon Courier", W / 2, 222);
+  g.shadowBlur = 0; g.shadowOffsetY = 0;
+  g.fillStyle = "#ffcf9e"; g.font = "italic 31px Georgia";
+  g.fillText("ten brass rings, one sack of mail, land before dark", W / 2, 272);
+  g.fillStyle = "rgba(24,14,34,.72)";
+  g.beginPath(); g.roundRect(W / 2 - 360, 308, 720, 150, 18); g.fill();
+  g.strokeStyle = "rgba(255,209,102,.6)"; g.lineWidth = 1.6; g.stroke();
+  g.fillStyle = "#f5e6c8"; g.font = "23px Georgia";
+  g.fillText("Arrows / WASD — climb, dive and bank down the canyon", W / 2, 352);
+  g.fillText("Shift / Ctrl — throttle      drag mouse — steer", W / 2, 390);
+  g.fillText("C — cockpit view      P — pause      M — mute", W / 2, 428);
+  const pulse = 0.72 + Math.sin(t * 3.4) * 0.28;
+  g.fillStyle = "rgba(255,209,102," + pulse.toFixed(2) + ")";
+  g.font = "bold 34px Georgia";
+  g.fillText("Press ENTER or click to take off", W / 2, 528);
+}
+
+function paintDone() {
+  g.fillStyle = "rgba(20,10,30,.55)"; g.fillRect(0, 0, W, H);
+  g.textAlign = "center";
+  g.fillStyle = "#fff6e0"; g.font = "bold 58px Georgia";
+  g.fillText(plane.verdict, W / 2, 268);
+  g.fillStyle = "#ffcf9e"; g.font = "italic 27px Georgia";
+  g.fillText(plane.grade, W / 2, 318);
+  g.fillStyle = "rgba(24,14,34,.75)";
+  g.beginPath(); g.roundRect(W / 2 - 260, 356, 520, 118, 18); g.fill();
+  g.strokeStyle = "rgba(255,209,102,.6)"; g.stroke();
+  g.fillStyle = "#ffd98a"; g.font = "bold 20px Georgia";
+  g.fillText("FINAL SCORE", W / 2, 398);
+  g.fillStyle = "#fff6e0"; g.font = "bold 52px Georgia";
+  g.fillText(String(plane.score), W / 2, 452);
+  g.fillStyle = "#f5e6c8"; g.font = "23px Georgia";
+  g.fillText("rings " + plane.ringIdx + " / " + RINGS.length + "   ·   press R to fly again", W / 2, 528);
+}
+
+function paint(t) {
+  if (mode === "title") { paintTitle(t); return; }
+  paintSky(t);
+  mesaRow(mesasFar, HORIZON + 6, "#6e3350", 0.02);
+  mesaRow(mesasNear, HORIZON + 16, "#53263d", 0.05);
+  paintGround(t);
+  paintStrip();
+  paintRings(t);
+  if (cam === "cockpit") paintCockpit(t); else paintPlaneChase(t);
+  paintHud();
+  if (mode === "paused") {
+    g.fillStyle = "rgba(20,10,30,.5)"; g.fillRect(0, 0, W, H);
+    g.textAlign = "center"; g.fillStyle = "#fff6e0"; g.font = "bold 54px Georgia";
+    g.fillText("Paused — the mail can wait a moment", W / 2, H / 2);
+    g.font = "25px Georgia"; g.fillStyle = "#ffcf9e";
+    g.fillText("press P to keep flying", W / 2, H / 2 + 48);
+  }
+  if (mode === "done") paintDone();
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  step(dt);
+  paint(now / 1000);
+  requestAnimationFrame(frame);
+}
+
+function takeOff() {
+  plane = freshPlane(); mode = "flying"; cam = "chase";
+  say("Thread the brass rings, courier");
+  startAudio();
+  if (audio && audio.state === "suspended") audio.resume();
+}
+
+window.addEventListener("keydown", (e) => {
+  if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"].includes(e.code)) e.preventDefault();
+  keys[e.code] = true;
+  if (e.code === "Enter" && mode === "title") takeOff();
+  if (e.code === "KeyR" && mode !== "title") takeOff();
+  if (e.code === "KeyC" && mode === "flying") cam = cam === "chase" ? "cockpit" : "chase";
+  if (e.code === "KeyP" && (mode === "flying" || mode === "paused")) mode = mode === "flying" ? "paused" : "flying";
+  if (e.code === "KeyM") { muted = !muted; if (engineGain) engineGain.gain.value = 0; }
+});
+window.addEventListener("keyup", (e) => { keys[e.code] = false; });
+cv.addEventListener("pointerdown", (e) => {
+  if (mode === "title") { takeOff(); return; }
+  drag = { x: e.clientX, y: e.clientY, dx: 0, dy: 0 };
+});
+window.addEventListener("pointermove", (e) => {
+  if (!drag) return;
+  drag.dx = clamp((e.clientX - drag.x) / 130, -1, 1);
+  drag.dy = clamp((drag.y - e.clientY) / 130, -1, 1);
+});
+window.addEventListener("pointerup", () => { drag = null; });
+
+// Staged stills for the entry dossier: ?shot=chase|cockpit|landing|title
+const shot = new URLSearchParams(location.search).get("shot");
+if (shot === "chase" || shot === "cockpit" || shot === "landing") {
+  mode = "flying"; frozen = true;
+  plane = freshPlane();
+  if (shot === "landing") {
+    plane.dist = STRIP_D - 1350; plane.x = 0.10; plane.alt = 104;
+    plane.speed = 94; plane.throttle = 0.34; plane.ringIdx = 10;
+    plane.score = 2480; plane.time = 96; plane.bank = 0.08; plane.pitch = -0.10;
+    say("Mesa strip ahead — ease her down");
+  } else {
+    plane.dist = 2880; plane.x = -0.08; plane.alt = 208;
+    plane.speed = 132; plane.throttle = 0.72; plane.ringIdx = 3;
+    plane.score = 740; plane.combo = 3; plane.time = 41;
+    plane.bank = 0.30; plane.pitch = 0.12;
+    say("Through the ring  +225");
+  }
+  cam = shot === "chase" ? "chase" : "cockpit";
+  plane.msgT = 9;
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
